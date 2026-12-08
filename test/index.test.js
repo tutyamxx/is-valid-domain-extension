@@ -1,4 +1,19 @@
-import isValidDomainExtension from '../index.js';
+import { jest } from '@jest/globals';
+
+const fetchTlds = jest.fn();
+jest.doMock('axios', () => ({ default: { get: fetchTlds } }));
+
+let isValidDomainExtension;
+
+beforeEach(async () => {
+    jest.resetModules();
+    fetchTlds.mockReset().mockResolvedValue({ data: '# Version 1\r\n COM \r\nORG\nXN--FIQS8S\nXN--Q9JYB4C\n' });
+    ({ default: isValidDomainExtension } = await import('../index.js'));
+});
+
+afterEach(() => {
+    jest.restoreAllMocks();
+});
 
 const validLegitimateDomainExtensions = [
     'www.example.com',                 // --| ASCII
@@ -49,4 +64,48 @@ test('Should handle concurrent calls', async () => {
     ]);
 
     expect(results).toEqual([true, true, false]);
+    expect(fetchTlds).toHaveBeenCalledTimes(1);
+});
+
+test('Rejects whitespace without fetching the TLD list', async () => {
+    expect(await isValidDomainExtension('   ')).toBe(false);
+    expect(fetchTlds).not.toHaveBeenCalled();
+});
+
+test('Rejects an extension when punycode conversion fails', async () => {
+    jest.spyOn(jest.requireActual('punycode/'), 'toASCII').mockImplementationOnce(() => {
+        throw new RangeError('Invalid extension');
+    });
+
+    expect(await isValidDomainExtension('example.com')).toBe(false);
+    expect(fetchTlds).not.toHaveBeenCalled();
+});
+
+test('Retries after a shared request fails without a cached list', async () => {
+    fetchTlds.mockRejectedValueOnce(new Error('Offline'));
+
+    const results = await Promise.all([
+        isValidDomainExtension('example.com'),
+        isValidDomainExtension('example.org')
+    ]);
+
+    expect(results).toEqual([false, false]);
+    expect(fetchTlds).toHaveBeenCalledTimes(1);
+    expect(await isValidDomainExtension('example.com')).toBe(true);
+    expect(fetchTlds).toHaveBeenCalledTimes(2);
+});
+
+test('Reuses the list for 24 hours and falls back to it if refresh fails', async () => {
+    const now = jest.spyOn(Date, 'now').mockReturnValue(0);
+    const day = 24 * 60 * 60 * 1000;
+
+    expect(await isValidDomainExtension('example.com')).toBe(true);
+    now.mockReturnValue(day - 1);
+    expect(await isValidDomainExtension('example.org')).toBe(true);
+    expect(fetchTlds).toHaveBeenCalledTimes(1);
+
+    now.mockReturnValue(day);
+    fetchTlds.mockRejectedValueOnce(new Error('Offline'));
+    expect(await isValidDomainExtension('example.com')).toBe(true);
+    expect(fetchTlds).toHaveBeenCalledTimes(2);
 });
